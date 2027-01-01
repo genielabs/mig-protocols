@@ -765,7 +765,8 @@ namespace MIG.Interfaces.Protocols
     public sealed class UpnpSmartControlPoint
     {
         private ArrayList activeDeviceList = ArrayList.Synchronized(new ArrayList());
-        private UPnPDeviceFactory deviceFactory = new UPnPDeviceFactory();
+        private readonly Action<Discovery> startDiscovery;
+        private bool stopped;
         private LifeTimeMonitor deviceLifeTimeClock = new LifeTimeMonitor();
         private Hashtable deviceTable = new Hashtable();
         private object deviceTableLock = new object();
@@ -781,13 +782,17 @@ namespace MIG.Interfaces.Protocols
 
         public UpnpSmartControlPoint() : this(true) { }
 
-        internal UpnpSmartControlPoint(bool startDiscovery)
+        // Separate SSDP sockets from device initialization so both discovery paths
+        // can also be exercised with a deterministic descriptor loader.
+        internal UpnpSmartControlPoint(Action<Discovery> loader)
         {
-            deviceFactory.OnDevice += DeviceFactoryCreationSink;
-            deviceFactory.OnFailed += DeviceFactoryFailedSink;
+            startDiscovery = loader;
             deviceLifeTimeClock.OnExpired += DeviceLifeTimeClockSink;
             deviceUpdateClock.OnExpired += DeviceUpdateClockSink;
+        }
 
+        internal UpnpSmartControlPoint(bool startDiscovery) : this(attempt => attempt.Start())
+        {
             hostNetworkInfo = new NetworkInfo(NetworkInfoNewInterfaceSink);
             hostNetworkInfo.OnInterfaceDisabled += NetworkInfoOldInterfaceSink;
 
@@ -804,21 +809,27 @@ namespace MIG.Interfaces.Protocols
 
         public void ShutDown()
         {
-            deviceFactory.OnDevice -= DeviceFactoryCreationSink;
+            lock (deviceTableLock)
+            {
+                if (stopped) return;
+                stopped = true;
+                foreach (DeviceInfo info in deviceTable.Values) info.Pending?.Dispose();
+                deviceTable.Clear();
+            }
             deviceLifeTimeClock.OnExpired -= DeviceLifeTimeClockSink;
             deviceUpdateClock.OnExpired -= DeviceUpdateClockSink;
-            hostNetworkInfo.OnInterfaceDisabled -= NetworkInfoOldInterfaceSink;
-            genericControlPoint.OnSearch -= UPnPControlPointSearchSink;
-            genericControlPoint.OnNotify -= SSDPNotifySink;
-            deviceFactory.OnFailed -= DeviceFactoryFailedSink;
-            deviceFactory.Shutdown();
-            deviceFactory = null;
+            if (genericControlPoint != null)
+            {
+                hostNetworkInfo.OnInterfaceDisabled -= NetworkInfoOldInterfaceSink;
+                genericControlPoint.OnSearch -= UPnPControlPointSearchSink;
+                genericControlPoint.OnNotify -= SSDPNotifySink;
+            }
             foreach (UPnPDevice dev in GetCurrentDevices())
             {
                 dev.Removed();
             }
             hostNetworkInfo = null;
-            genericControlPoint.Dispose();
+            genericControlPoint?.Dispose();
             genericControlPoint = null;
         }
 
@@ -875,27 +886,64 @@ namespace MIG.Interfaces.Protocols
             }
         }
 
-        private void DeviceFactoryFailedSink(UPnPDeviceFactory sender, Uri url, Exception error, string udn)
+        // The factory can finish with the URL of any SCPD, including on failure.
+        // Bind callbacks to this particular request, not just its UDN or URL.
+        internal sealed class Discovery : IDisposable
         {
-            // Let the next SSDP announcement retry a failed description fetch.
-            lock (deviceTableLock)
+            private readonly UpnpSmartControlPoint owner;
+            private readonly System.Threading.Timer deadline;
+            internal readonly string Udn;
+            internal readonly Uri Location;
+            private readonly int maxAge;
+
+            internal Discovery(UpnpSmartControlPoint owner, string udn, Uri location, int maxAge)
             {
-                if (udn != null && deviceTable[udn] is DeviceInfo info &&
-                    info.Device == null && info.BaseURL == url)
-                    deviceTable.Remove(udn);
+                this.owner = owner;
+                Udn = udn;
+                Location = location;
+                this.maxAge = maxAge;
+                deadline = new System.Threading.Timer(_ => Expire(), null, 30000, -1);
             }
+
+            internal void Start()
+            {
+                // Use the one-shot factory so an abandoned fetch is not retained
+                // indefinitely by a shared factory's table of active requests.
+                new UPnPDeviceFactory(Location, maxAge, Completed, Failed, IPAddress.Any, Udn);
+            }
+
+            internal void Completed(UPnPDeviceFactory sender, UPnPDevice device, Uri document)
+            {
+                owner.CompleteDiscovery(this, device);
+            }
+
+            internal void Failed(UPnPDeviceFactory sender, Uri document, Exception error, string udn)
+            {
+                if (udn == Udn) Expire();
+            }
+
+            internal void Expire() => owner.CompleteDiscovery(this, null);
+            public void Dispose() => deadline.Dispose();
         }
 
-        private void DeviceFactoryCreationSink(UPnPDeviceFactory sender, UPnPDevice device, Uri locationURL)
+        private void CompleteDiscovery(Discovery request, UPnPDevice device)
         {
             lock (deviceTableLock)
             {
-                // Device creation is asynchronous. Ignore replies after removal or relocation.
-                if (!(deviceTable[device.UniqueDeviceName] is DeviceInfo info) ||
-                    info.Device != null || info.BaseURL != locationURL) return;
+                if (!(deviceTable[request.Udn] is DeviceInfo info) || info.Pending != request) return;
+                request.Dispose();
+                if (device == null || device.UniqueDeviceName != request.Udn ||
+                    !Uri.TryCreate(device.LocationURL, UriKind.Absolute, out var descriptor) ||
+                    descriptor != info.BaseURL)
+                {
+                    // A later search response or alive announcement can retry.
+                    deviceTable.Remove(request.Udn);
+                    return;
+                }
+                info.Pending = null;
                 info.Device = device;
-                deviceTable[device.UniqueDeviceName] = info;
-                deviceLifeTimeClock.Add(device.UniqueDeviceName, device.ExpirationTimeout);
+                deviceTable[request.Udn] = info;
+                deviceLifeTimeClock.Add(request.Udn, info.MaxAge);
                 activeDeviceList.Add(device);
             }
             OnAddedDeviceEvent.Fire(this, device);
@@ -911,6 +959,7 @@ namespace MIG.Interfaces.Protocols
                     return;
                 }
                 info = (DeviceInfo)deviceTable[obj];
+                if (info.Pending != null) return;
                 deviceTable.Remove(obj);
                 deviceUpdateClock.Remove(obj);
                 if (activeDeviceList.Contains(info.Device))
@@ -1021,7 +1070,7 @@ namespace MIG.Interfaces.Protocols
                 while (enumerator.MoveNext())
                 {
                     string key = (string)enumerator.Key;
-                    deviceLifeTimeClock.Add(key, 20);
+                    if (((DeviceInfo)enumerator.Value).Device != null) deviceLifeTimeClock.Add(key, 20);
                 }
             }
             if (genericControlPoint != null)
@@ -1052,49 +1101,7 @@ namespace MIG.Interfaces.Protocols
                 }
                 else
                 {
-                    lock (deviceTableLock)
-                    {
-                        if (!deviceTable.ContainsKey(USN))
-                        {
-                            DeviceInfo info = new DeviceInfo();
-                            info.Device = null;
-                            info.UDN = USN;
-                            info.NotifyTime = DateTime.Now;
-                            info.BaseURL = LocationURL;
-                            info.MaxAge = MaxAge;
-                            info.LocalEP = local;
-                            info.SourceEP = source;
-                            deviceTable[USN] = info;
-                            deviceFactory.CreateDevice(info.BaseURL, info.MaxAge, IPAddress.Any, info.UDN);
-                        }
-                        else
-                        {
-                            DeviceInfo info2 = (DeviceInfo)deviceTable[USN];
-                            if (info2.Device != null)
-                            {
-                                if (info2.BaseURL.Equals(LocationURL))
-                                {
-                                    deviceUpdateClock.Remove(info2.UDN);
-                                    info2.PendingBaseURL = null;
-                                    info2.PendingMaxAge = 0;
-                                    info2.PendingLocalEP = null;
-                                    info2.PendingSourceEP = null;
-                                    info2.NotifyTime = DateTime.Now;
-                                    deviceTable[USN] = info2;
-                                    deviceLifeTimeClock.Add(info2.UDN, MaxAge);
-                                }
-                                else if (info2.NotifyTime.AddSeconds(10.0).Ticks < DateTime.Now.Ticks)
-                                {
-                                    info2.PendingBaseURL = LocationURL;
-                                    info2.PendingMaxAge = MaxAge;
-                                    info2.PendingLocalEP = local;
-                                    info2.PendingSourceEP = source;
-                                    deviceTable[USN] = info2;
-                                    deviceUpdateClock.Add(info2.UDN, 3);
-                                }
-                            }
-                        }
-                    }
+                    UPnPControlPointSearchSink(source, local, LocationURL, USN, SearchTarget, MaxAge);
                 }
             }
         }
@@ -1117,6 +1124,7 @@ namespace MIG.Interfaces.Protocols
             try
             {
                 DeviceInfo info = (DeviceInfo)deviceTable[UDN];
+                info.Pending?.Dispose();
                 device = info.Device;
                 deviceTable.Remove(UDN);
                 deviceLifeTimeClock.Remove(info.UDN);
@@ -1129,50 +1137,56 @@ namespace MIG.Interfaces.Protocols
             return device;
         }
 
-        private void UPnPControlPointSearchSink(IPEndPoint source, IPEndPoint local, Uri LocationURL, string USN, string SearchTarget, int MaxAge)
+        internal void UPnPControlPointSearchSink(IPEndPoint source, IPEndPoint local, Uri LocationURL, string USN, string SearchTarget, int MaxAge)
         {
+            if (string.IsNullOrEmpty(USN) || LocationURL == null || !LocationURL.IsAbsoluteUri) return;
+            Discovery request;
             lock (deviceTableLock)
             {
-                if (!deviceTable.ContainsKey(USN))
+                if (stopped) return;
+                if (deviceTable[USN] is DeviceInfo current)
                 {
-                    DeviceInfo info = new DeviceInfo();
-                    info.Device = null;
-                    info.UDN = USN;
-                    info.NotifyTime = DateTime.Now;
-                    info.BaseURL = LocationURL;
-                    info.MaxAge = MaxAge;
-                    info.LocalEP = local;
-                    info.SourceEP = source;
-                    deviceTable[USN] = info;
-                    deviceFactory.CreateDevice(info.BaseURL, info.MaxAge, IPAddress.Any, info.UDN);
-                }
-                else
-                {
-                    DeviceInfo info2 = (DeviceInfo)deviceTable[USN];
-                    if (info2.Device != null)
+                    if (current.Device != null)
                     {
-                        if (info2.BaseURL.Equals(LocationURL))
+                        if (current.BaseURL == LocationURL)
                         {
-                            deviceUpdateClock.Remove(info2.UDN);
-                            info2.PendingBaseURL = null;
-                            info2.PendingMaxAge = 0;
-                            info2.PendingLocalEP = null;
-                            info2.PendingSourceEP = null;
-                            info2.NotifyTime = DateTime.Now;
-                            deviceTable[USN] = info2;
-                            deviceLifeTimeClock.Add(info2.UDN, MaxAge);
+                            deviceUpdateClock.Remove(USN);
+                            current.PendingBaseURL = null;
+                            current.PendingLocalEP = current.PendingSourceEP = null;
+                            current.NotifyTime = DateTime.Now;
+                            current.MaxAge = MaxAge;
+                            deviceTable[USN] = current;
+                            deviceLifeTimeClock.Add(USN, MaxAge);
                         }
-                        else if (info2.NotifyTime.AddSeconds(10.0).Ticks < DateTime.Now.Ticks)
+                        else if (current.NotifyTime.AddSeconds(10) < DateTime.Now)
                         {
-                            info2.PendingBaseURL = LocationURL;
-                            info2.PendingMaxAge = MaxAge;
-                            info2.PendingLocalEP = local;
-                            info2.PendingSourceEP = source;
-                            deviceTable[USN] = info2;
-                            deviceUpdateClock.Add(info2.UDN, 3);
+                            current.PendingBaseURL = LocationURL;
+                            current.PendingMaxAge = MaxAge;
+                            current.PendingLocalEP = local;
+                            current.PendingSourceEP = source;
+                            deviceTable[USN] = current;
+                            deviceUpdateClock.Add(USN, 3);
                         }
+                        return;
                     }
+                    // Duplicate SSDP traffic must not extend the initialization deadline.
+                    if (current.BaseURL == LocationURL) return;
+                    current.Pending?.Dispose();
                 }
+
+                request = new Discovery(this, USN, LocationURL, MaxAge);
+                deviceTable[USN] = new DeviceInfo
+                {
+                    UDN = USN, BaseURL = LocationURL, NotifyTime = DateTime.Now,
+                    MaxAge = MaxAge, LocalEP = local, SourceEP = source, Pending = request
+                };
+            }
+
+            try { startDiscovery(request); }
+            catch (Exception ex)
+            {
+                request.Expire();
+                EventLogger.Log(this, EventLogEntryType.Error, "UPnP discovery failed: " + ex.GetType().Name);
             }
         }
 
@@ -1181,6 +1195,7 @@ namespace MIG.Interfaces.Protocols
         [StructLayout(LayoutKind.Sequential)]
         private struct DeviceInfo
         {
+            public Discovery Pending;
             public UPnPDevice Device;
             public DateTime NotifyTime;
             public string UDN;
