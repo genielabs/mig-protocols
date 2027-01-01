@@ -28,7 +28,7 @@ using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
-using System.Threading;
+using System.Xml;
 using System.Xml.Linq;
 using MIG.Config;
 using MIG.Interfaces.HomeAutomation.Commons;
@@ -47,8 +47,8 @@ namespace MIG.Interfaces.Protocols
         private UpnpSmartControlPoint controlPoint;
         private UPnPControlPoint _uPnPControlPoint;
         private bool isConnected;
-        private object deviceOperationLock = new object();
-        private List<InterfaceModule> modules = new List<InterfaceModule>();
+        private readonly object deviceOperationLock = new object();
+        private readonly List<InterfaceModule> modules = new List<InterfaceModule>();
         //private UPnPDevice localDevice;
 
         #endregion
@@ -118,13 +118,8 @@ namespace MIG.Interfaces.Protocols
 
         public List<InterfaceModule> GetModules()
         {
-            Thread updatePropertiesAsync = new Thread(() =>
-            {
-                Thread.Sleep(2000);
-                UpdateDeviceProperties();
-            });
-            updatePropertiesAsync.Start();
-            return modules;
+            // The host may enumerate this snapshot while discovery continues.
+            lock (modules) return new List<InterfaceModule>(modules);
         }
 
         public bool IsConnected
@@ -136,11 +131,12 @@ namespace MIG.Interfaces.Protocols
         {
             if (controlPoint == null)
             {
-                controlPoint = new UpnpSmartControlPoint();
+                controlPoint = new UpnpSmartControlPoint(false);
                 controlPoint.OnAddedDevice += controlPoint_OnAddedDevice;
                 controlPoint.OnRemovedDevice += controlPoint_OnRemovedDevice;
                 controlPoint.OnDeviceExpired += controlPoint_OnDeviceExpired;
                 isConnected = true;
+                controlPoint.StartDiscovery();
             }
             OnInterfaceModulesChanged(this.GetDomain());
             return true;
@@ -161,8 +157,9 @@ namespace MIG.Interfaces.Protocols
                 controlPoint.OnAddedDevice -= controlPoint_OnAddedDevice;
                 controlPoint.OnRemovedDevice -= controlPoint_OnRemovedDevice;
                 controlPoint.OnDeviceExpired -= controlPoint_OnDeviceExpired;
-                controlPoint.ShutDown();
+                var previous = controlPoint;
                 controlPoint = null;
+                previous.ShutDown();
             }
             isConnected = false;
         }
@@ -174,15 +171,39 @@ namespace MIG.Interfaces.Protocols
 
         public object InterfaceControl(MigInterfaceCommand request)
         {
+            return ExecuteCommand(request, GetUpnpDevice(request.Address));
+        }
+
+        internal object ExecuteCommand(MigInterfaceCommand request, UPnPDevice device)
+        {
+            if (device == null) return new ResponseStatus(Status.Error, "UPnP device unavailable");
+            try
+            {
+                return Dispatch(request, device);
+            }
+            catch (TimeoutException) { return new ResponseStatus(Status.Error, "UPnP action timeout"); }
+            catch (UPnPInvokeException ex)
+            {
+                return new ResponseStatus(Status.Error, ex.UPNP == null
+                    ? "UPnP action unavailable" : "UPnP error " + ex.UPNP.ErrorCode);
+            }
+            catch (System.Net.Http.HttpRequestException) { return new ResponseStatus(Status.Error, "UPnP device unreachable"); }
+            catch (NotSupportedException ex) { return new ResponseStatus(Status.Error, ex.Message); }
+            catch (Exception ex)
+            {
+                return new ResponseStatus(Status.Error, "UPnP command failed: " + ex.GetType().Name);
+            }
+        }
+
+        private object Dispatch(MigInterfaceCommand request, UPnPDevice device)
+        {
             object returnValue = new ResponseStatus(Status.Ok);
             bool raiseEvent = false;
             string eventParameter = "Status.Unhandled";
             string eventValue = "";
-            //
-            var device = GetUpnpDevice(request.Address);
-
-            Commands command;
-            Enum.TryParse(request.Command.Replace(".", "_"), out command);
+            var name = request.Command.Replace(".", "_");
+            if (!Enum.TryParse(name, out Commands command) || command.ToString() != name)
+                return new ResponseStatus(Status.Error, "Unsupported UPnP command");
 
             // TODO: ??? Commands: SwitchPower, Dimming
 
@@ -216,16 +237,15 @@ namespace MIG.Interfaces.Protocols
                     eventValue = (double.Parse(request.GetOption(0)) / 100d).ToString(CultureInfo.InvariantCulture);
                 }
                 break;
-            case Commands.Control_Toggle:
-                // TODO: not implemented yet
-                break;
+            default:
+                return new ResponseStatus(Status.Error, "Unsupported UPnP command");
             case Commands.AvMedia_GetItem:
             case Commands.AvMedia_GetUri:
             case Commands.AvMedia_Browse:
             case Commands.AvMedia_BrowsePage:
             case Commands.AvMedia_GetSystemUpdateID:
                 var directory = device?.Services?.Cast<UPnPService>().FirstOrDefault(s =>
-                    s.ServiceID.StartsWith("urn:upnp-org:serviceId:ContentDirectory", StringComparison.Ordinal));
+                    s.ServiceID?.StartsWith("urn:upnp-org:serviceId:ContentDirectory", StringComparison.Ordinal) == true);
                 if (directory == null)
                     return new ResponseStatus(Status.Error, "ContentDirectory unavailable");
                 return ContentDirectory.Execute(command, request, (action, args) =>
@@ -243,14 +263,12 @@ namespace MIG.Interfaces.Protocols
                         currentSpeed
                     };
                     InvokeUpnpDeviceService(device, "AVTransport", "GetTransportInfo", args);
-                    //
-                    string jsonres = "{ ";
-                    jsonres += "\"CurrentTransportState\" : \"" + transportState.DataValue + "\", ";
-                    jsonres += "\"CurrentTransportStatus\" : \"" + transportStatus.DataValue + "\", ";
-                    jsonres += "\"CurrentSpeed\" : \"" + currentSpeed.DataValue + "\"";
-                    jsonres += " }";
-                    //
-                    returnValue = jsonres;
+                    returnValue = Serialization.JsonSerialize(new
+                    {
+                        CurrentTransportState = transportState.DataValue?.ToString() ?? "",
+                        CurrentTransportStatus = transportStatus.DataValue?.ToString() ?? "",
+                        CurrentSpeed = currentSpeed.DataValue?.ToString() ?? ""
+                    });
                 }
                 break;
             case Commands.AvMedia_GetMediaInfo:
@@ -278,20 +296,18 @@ namespace MIG.Interfaces.Protocols
                         writeStatus
                     };
                     InvokeUpnpDeviceService(device, "AVTransport", "GetMediaInfo", args);
-                    //
-                    string jsonres = "{ ";
-                    jsonres += "\"NrTracks\" : \"" + nrTracks.DataValue + "\", ";
-                    jsonres += "\"MediaDuration\" : \"" + mediaDuration.DataValue + "\", ";
-                    jsonres += "\"CurrentURI\" : \"" + currentUri.DataValue + "\", ";
-                    jsonres += "\"CurrentURIMetaData\" : " + Serialization.JsonSerialize(GetJsonFromXmlItem(currentUriMetadata.DataValue.ToString())) + ", ";
-                    jsonres += "\"NextURI\" : \"" + nextUri.DataValue + "\", ";
-                    jsonres += "\"NextURIMetaData\" : " + Serialization.JsonSerialize(GetJsonFromXmlItem(nextUriMetadata.DataValue.ToString())) + ", ";
-                    jsonres += "\"PlayMedium\" : \"" + playMedium.DataValue + "\", ";
-                    jsonres += "\"RecordMedium\" : \"" + recordMedium.DataValue + "\", ";
-                    jsonres += "\"WriteStatus\" : \"" + writeStatus.DataValue + "\"";
-                    jsonres += " }";
-                    //
-                    returnValue = jsonres;
+                    returnValue = Serialization.JsonSerialize(new
+                    {
+                        NrTracks = nrTracks.DataValue?.ToString() ?? "",
+                        MediaDuration = mediaDuration.DataValue?.ToString() ?? "",
+                        CurrentURI = currentUri.DataValue?.ToString() ?? "",
+                        CurrentURIMetaData = GetJsonFromXmlItem(currentUriMetadata.DataValue?.ToString() ?? ""),
+                        NextURI = nextUri.DataValue?.ToString() ?? "",
+                        NextURIMetaData = GetJsonFromXmlItem(nextUriMetadata.DataValue?.ToString() ?? ""),
+                        PlayMedium = playMedium.DataValue?.ToString() ?? "",
+                        RecordMedium = recordMedium.DataValue?.ToString() ?? "",
+                        WriteStatus = writeStatus.DataValue?.ToString() ?? ""
+                    });
                 }
                 break;
             case Commands.AvMedia_GetPositionInfo:
@@ -317,19 +333,17 @@ namespace MIG.Interfaces.Protocols
                         absoluteCount
                     };
                     InvokeUpnpDeviceService(device, "AVTransport", "GetPositionInfo", args);
-                    //
-                    string jsonres = "{";
-                    jsonres += "\"Track\" : \"" + currentTrack.DataValue + "\",";
-                    jsonres += "\"TrackDuration\" : \"" + trackDuration.DataValue + "\",";
-                    jsonres += "\"TrackMetaData\" : " + Serialization.JsonSerialize(GetJsonFromXmlItem(trackMetadata.DataValue.ToString())) + ",";
-                    jsonres += "\"TrackURI\" : \"" + trackUri.DataValue + "\",";
-                    jsonres += "\"RelTime\" : \"" + relativeTime.DataValue + "\",";
-                    jsonres += "\"AbsTime\" : \"" + absoluteTime.DataValue + "\",";
-                    jsonres += "\"RelCount\" : \"" + relativeCount.DataValue + "\",";
-                    jsonres += "\"AbsCount\" : \"" + absoluteCount.DataValue + "\"";
-                    jsonres += "}";
-                    //
-                    returnValue = jsonres;
+                    returnValue = Serialization.JsonSerialize(new
+                    {
+                        Track = currentTrack.DataValue?.ToString() ?? "",
+                        TrackDuration = trackDuration.DataValue?.ToString() ?? "",
+                        TrackMetaData = GetJsonFromXmlItem(trackMetadata.DataValue?.ToString() ?? ""),
+                        TrackURI = trackUri.DataValue?.ToString() ?? "",
+                        RelTime = relativeTime.DataValue?.ToString() ?? "",
+                        AbsTime = absoluteTime.DataValue?.ToString() ?? "",
+                        RelCount = relativeCount.DataValue?.ToString() ?? "",
+                        AbsCount = absoluteCount.DataValue?.ToString() ?? ""
+                    });
                 }
                 break;
             case Commands.AvMedia_SetUri:
@@ -543,130 +557,102 @@ namespace MIG.Interfaces.Protocols
 
         #region Private Members
 
-        private string GetJsonFromXmlItem(String metadata)
+        // Keep the legacy nested JSON string. Empty or vendor-specific metadata
+        // must not discard an otherwise valid transport/position response.
+        internal static string GetJsonFromXmlItem(string metadata)
         {
-            var item = XDocument.Parse(metadata, LoadOptions.SetBaseUri).Descendants().Where(ii => ii.Name.LocalName == "item").First();
-            return Serialization.JsonSerialize(item, true);
+            if (string.IsNullOrWhiteSpace(metadata) || metadata == "NOT_IMPLEMENTED") return "";
+            try
+            {
+                var item = XDocument.Parse(metadata).Descendants().FirstOrDefault(e => e.Name.LocalName == "item");
+                return item == null ? "" : Serialization.JsonSerialize(item, true);
+            }
+            catch (XmlException) { return ""; }
         }
 
         private UPnPDevice GetUpnpDevice(string deviceId)
         {
-            UPnPDevice device = null;
-            if (controlPoint == null) return null;
-            foreach (UPnPDevice d in controlPoint.DeviceTable)
-            {
-                if (d.UniqueDeviceName == deviceId)
-                {
-                    device = d;
-                    break;
-                }
-            }
-            return device;
+            return controlPoint?.GetCurrentDevices().FirstOrDefault(d => d.UniqueDeviceName == deviceId);
         }
 
-        private void InvokeUpnpDeviceService(UPnPDevice device, string serviceId, string methodName, params UPnPArgument[] args)
+        private static void InvokeUpnpDeviceService(UPnPDevice device, string serviceId, string methodName, params UPnPArgument[] args)
         {
-            foreach (UPnPService s in device.Services)
-            {
-                if (s.ServiceID.StartsWith("urn:upnp-org:serviceId:" + serviceId))
-                {
-                    s.InvokeSync(methodName, args);
-                }
-            }
+            var service = device.Services?.Cast<UPnPService>().FirstOrDefault(s =>
+                s.ServiceID?.StartsWith("urn:upnp-org:serviceId:" + serviceId, StringComparison.Ordinal) == true);
+            if (service == null) throw new NotSupportedException(serviceId + " unavailable");
+            if (service.GetAction(methodName) == null)
+                throw new NotSupportedException(serviceId + "." + methodName + " unavailable");
+            service.InvokeSync(methodName, args, 10000);
         }
 
         private void controlPoint_OnAddedDevice(UpnpSmartControlPoint sender, UPnPDevice device)
         {
-            // TODO: check if commenting this results in more devices discovered
-            //if (String.IsNullOrWhiteSpace(device.StandardDeviceType))
-            //    return;
-
-            //foreach (UPnPService s in device.Services)
-            //{
-            //    s.Subscribe(1000, new UPnPService.UPnPEventSubscribeHandler(_subscribe_sink));
-            //}
-
             lock (deviceOperationLock)
             {
-
-                var module = modules.Find(m => m.Address == device.UniqueDeviceName);
-                if (module == null)
-                {
-                    module = new InterfaceModule
-                    {
-                        Domain = Domain,
-                        Address = device.UniqueDeviceName,
-                        Description = device.FriendlyName + " (" + device.ModelName + ")",
-                        CustomData = new UpnpModuleData()
-                        {
-                            Type = ModuleTypes.Generic,
-                            Holder =  new DeviceHolder
-                            {
-                                Device = device,
-                                Initialized = false
-                            }
-                        }
-                    };
-                    if (device.StandardDeviceType == "MediaRenderer")
-                    {
-                        module.CustomData.Type = ModuleTypes.MediaReceiver;
-                    }
-                    else if (device.StandardDeviceType == "MediaServer")
-                    {
-                        module.CustomData.Type = ModuleTypes.MediaTransmitter;
-                    }
-                    else if (device.StandardDeviceType == "SwitchPower")
-                    {
-                        module.CustomData.Type = ModuleTypes.Switch;
-                    }
-                    else if (device.StandardDeviceType == "BinaryLight")
-                    {
-                        module.CustomData.Type = ModuleTypes.Light;
-                    }
-                    else if (device.StandardDeviceType == "DimmableLight")
-                    {
-                        module.CustomData.Type = ModuleTypes.Dimmer;
-                    }
-                    else
-                    {
-                        module.CustomData.Type = ModuleTypes.Sensor;
-                    }
-                    modules.Add(module);
-                }
-                //
-                OnInterfacePropertyChanged(this.GetDomain(), "1", "DLNA/UPnP Controller", "Controller.Status", "Added node " + module.Description);
-                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "Node added " + device.FriendlyName, "UPnP.Status", "online");
+                if (sender != controlPoint || !ReferenceEquals(GetUpnpDevice(device.UniqueDeviceName), device)) return;
+                RegisterDevice(device);
             }
-            OnInterfaceModulesChanged(this.GetDomain());
+        }
+
+        internal void RegisterDevice(UPnPDevice device)
+        {
+            lock (deviceOperationLock)
+            {
+                var address = device.UniqueDeviceName;
+                var module = modules.Find(m => m.Address == address);
+                bool isNew = module == null;
+                if (isNew) module = new InterfaceModule { Domain = Domain, Address = address };
+                var data = new UpnpModuleData { Holder = new DeviceHolder { Device = device } };
+                switch (device.StandardDeviceType)
+                {
+                    case "MediaRenderer": data.Type = ModuleTypes.MediaReceiver; break;
+                    case "MediaServer": data.Type = ModuleTypes.MediaTransmitter; break;
+                    case "SwitchPower": data.Type = ModuleTypes.Switch; break;
+                    case "BinaryLight": data.Type = ModuleTypes.Light; break;
+                    case "DimmableLight": data.Type = ModuleTypes.Dimmer; break;
+                    default: data.Type = ModuleTypes.Sensor; break;
+                }
+                lock (modules)
+                {
+                    module.Description = device.FriendlyName + " (" + device.ModelName + ")";
+                    module.CustomData = data;
+                    if (isNew) modules.Add(module);
+                }
+
+                // HomeGenie restores previously known modules during this synchronous refresh.
+                OnInterfaceModulesChanged(Domain);
+                OnInterfacePropertyChanged(Domain, "1", "DLNA/UPnP Controller", "Controller.Status", "Added node " + module.Description);
+                OnInterfacePropertyChanged(Domain, address, "Node added " + device.FriendlyName, "UPnP.Status", "online");
+                UpdateDeviceProperties(device);
+                data.Holder.Initialized = true;
+            }
         }
 
         private void controlPoint_OnRemovedDevice(UpnpSmartControlPoint sender, UPnPDevice device)
         {
-            lock (deviceOperationLock)
-            {
-                var module = modules.Find(m => m.Address == device.UniqueDeviceName);
-                if (module != null)
-                {
-                    OnInterfacePropertyChanged(this.GetDomain(), "1", "DLNA/UPnP Controller", "Controller.Status", "Removed node " + module.Description);
-                    OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "Node removed " + device.FriendlyName, "UPnP.Status", "offline");
-                    //modules.Remove(module);
-                    OnInterfaceModulesChanged(this.GetDomain());
-                }
-            }
+            MarkUnavailable(device, false, sender);
         }
 
         private void controlPoint_OnDeviceExpired(UpnpSmartControlPoint sender, UPnPDevice device)
         {
+            MarkUnavailable(device, true, sender);
+        }
+
+        internal void MarkUnavailable(UPnPDevice device, bool expired, UpnpSmartControlPoint sender = null)
+        {
             lock (deviceOperationLock)
             {
+                if (sender != null && sender != controlPoint) return;
                 var module = modules.Find(m => m.Address == device.UniqueDeviceName);
-                if (module != null)
-                {
-                    OnInterfacePropertyChanged(this.GetDomain(), "1", "DLNA/UPnP Controller", "Controller.Status", "Node expired " + module.Description);
-                    OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "Node expired " + device.FriendlyName, "UPnP.Status", "expired");
-                    //modules.Remove(module);
-                    OnInterfaceModulesChanged(this.GetDomain());
-                }
+                // A delayed byebye/expiry belongs to the old instance, even when UDNs match.
+                if (module == null || !(module.CustomData is UpnpModuleData data) ||
+                    !ReferenceEquals(data.Holder.Device, device)) return;
+                OnInterfacePropertyChanged(Domain, "1", "DLNA/UPnP Controller", "Controller.Status",
+                    (expired ? "Node expired " : "Removed node ") + module.Description);
+                OnInterfacePropertyChanged(Domain, device.UniqueDeviceName,
+                    (expired ? "Node expired " : "Node removed ") + device.FriendlyName,
+                    "UPnP.Status", expired ? "expired" : "offline");
+                OnInterfaceModulesChanged(Domain);
             }
         }
 
@@ -684,80 +670,51 @@ namespace MIG.Interfaces.Protocols
         //Console.WriteLine("\n\n\n" + sender.ServiceURN + " - " + SEQ + "\n\n\n");
         //        }
 
-        private void UpdateDeviceProperties()
+        private void UpdateDeviceProperties(UPnPDevice device)
         {
-            lock (deviceOperationLock)
+            if (String.IsNullOrWhiteSpace(device.StandardDeviceType)) return;
+            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.DeviceType", device.StandardDeviceType);
+            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.Version", device.Major + "." + device.Minor);
+            // TODO: the following events are HG specific and should be moved somehow into HG code
+            if (device.StandardDeviceType == "MediaRenderer")
             {
-                for (int d = 0; d < modules.Count; d++)
-                {
-                    var module = modules[d];
-                    var deviceHolder = module.CustomData.Holder as DeviceHolder;
-                    if (deviceHolder.Initialized)
-                        continue;
-                    deviceHolder.Initialized = true;
-                    var device = deviceHolder.Device;
-                    if (!String.IsNullOrWhiteSpace(device.StandardDeviceType))
-                    {
-                        OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.DeviceType", device.StandardDeviceType);
-                        OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.Version", device.Major + "." + device.Minor);
-                        // TODO: the following events are HG specific and should be moved somehow into HG code
-                        if (device.StandardDeviceType == "MediaRenderer")
-                        {
-                            module.CustomData.Type = ModuleTypes.MediaReceiver;
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "Widget.DisplayModule", "homegenie/generic/mediareceiver");
-                        }
-                        else if (device.StandardDeviceType == "MediaServer")
-                        {
-                            module.CustomData.Type = ModuleTypes.MediaTransmitter;
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "Widget.DisplayModule", "homegenie/generic/mediaserver");
-                        }
-                        else if (device.StandardDeviceType == "SwitchPower")
-                        {
-                            module.CustomData.Type = ModuleTypes.Switch;
-                        }
-                        else if (device.StandardDeviceType == "BinaryLight")
-                        {
-                            module.CustomData.Type = ModuleTypes.Light;
-                        }
-                        else if (device.StandardDeviceType == "DimmableLight")
-                        {
-                            module.CustomData.Type = ModuleTypes.Dimmer;
-                        }
-                        else if (device.HasPresentation && device.PresentationURL != null)
-                        {
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "Widget.DisplayModule", "homegenie/generic/link");
-                        }
-                        if (!String.IsNullOrWhiteSpace(device.DeviceURN))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.DeviceURN", device.DeviceURN);
-                        if (!String.IsNullOrWhiteSpace(device.DeviceURN_Prefix))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.DeviceURN_Prefix", device.DeviceURN_Prefix);
-                        if (!String.IsNullOrWhiteSpace(device.FriendlyName))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.FriendlyName", device.FriendlyName);
-                        if (!String.IsNullOrWhiteSpace(device.LocationURL))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.LocationURL", device.LocationURL);
-                        if (!String.IsNullOrWhiteSpace(device.ModelName))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelName", device.ModelName);
-                        if (!String.IsNullOrWhiteSpace(device.ModelNumber))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelNumber", device.ModelNumber);
-                        if (!String.IsNullOrWhiteSpace(device.ModelDescription))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelDescription", device.ModelDescription);
-                        if (device.ModelURL != null)
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelURL", device.ModelURL.ToString());
-                        if (!String.IsNullOrWhiteSpace(device.Manufacturer))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.Manufacturer", device.Manufacturer);
-                        if (!String.IsNullOrWhiteSpace(device.ManufacturerURL))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ManufacturerURL", device.ManufacturerURL);
-                        if (!String.IsNullOrWhiteSpace(device.PresentationURL))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.PresentationURL", device.PresentationURL);
-                        if (!String.IsNullOrWhiteSpace(device.UniqueDeviceName))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.UniqueDeviceName", device.UniqueDeviceName);
-                        if (!String.IsNullOrWhiteSpace(device.SerialNumber))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.SerialNumber", device.SerialNumber);
-                        if (!String.IsNullOrWhiteSpace(device.StandardDeviceType))
-                            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.StandardDeviceType", device.StandardDeviceType);
-                    }
-                }
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "Widget.DisplayModule", "homegenie/generic/mediareceiver");
             }
+            else if (device.StandardDeviceType == "MediaServer")
+            {
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "Widget.DisplayModule", "homegenie/generic/mediaserver");
+            }
+            else if (device.HasPresentation && device.PresentationURL != null)
+            {
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "Widget.DisplayModule", "homegenie/generic/link");
+            }
+            if (!String.IsNullOrWhiteSpace(device.DeviceURN))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.DeviceURN", device.DeviceURN);
+            if (!String.IsNullOrWhiteSpace(device.DeviceURN_Prefix))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.DeviceURN_Prefix", device.DeviceURN_Prefix);
+            if (!String.IsNullOrWhiteSpace(device.FriendlyName))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.FriendlyName", device.FriendlyName);
+            if (!String.IsNullOrWhiteSpace(device.LocationURL))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.LocationURL", device.LocationURL);
+            if (!String.IsNullOrWhiteSpace(device.ModelName))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelName", device.ModelName);
+            if (!String.IsNullOrWhiteSpace(device.ModelNumber))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelNumber", device.ModelNumber);
+            if (!String.IsNullOrWhiteSpace(device.ModelDescription))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelDescription", device.ModelDescription);
+            if (device.ModelURL != null)
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ModelURL", device.ModelURL.ToString());
+            if (!String.IsNullOrWhiteSpace(device.Manufacturer))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.Manufacturer", device.Manufacturer);
+            if (!String.IsNullOrWhiteSpace(device.ManufacturerURL))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.ManufacturerURL", device.ManufacturerURL);
+            if (!String.IsNullOrWhiteSpace(device.PresentationURL))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.PresentationURL", device.PresentationURL);
+            if (!String.IsNullOrWhiteSpace(device.UniqueDeviceName))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.UniqueDeviceName", device.UniqueDeviceName);
+            if (!String.IsNullOrWhiteSpace(device.SerialNumber))
+                OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.SerialNumber", device.SerialNumber);
+            OnInterfacePropertyChanged(this.GetDomain(), device.UniqueDeviceName, "UPnP " + device.FriendlyName, "UPnP.StandardDeviceType", device.StandardDeviceType);
         }
 
 
@@ -822,9 +779,12 @@ namespace MIG.Interfaces.Protocols
         private string searchFilter = "upnp:rootdevice";
         //"ssdp:all"; //
 
-        public UpnpSmartControlPoint()
+        public UpnpSmartControlPoint() : this(true) { }
+
+        internal UpnpSmartControlPoint(bool startDiscovery)
         {
             deviceFactory.OnDevice += DeviceFactoryCreationSink;
+            deviceFactory.OnFailed += DeviceFactoryFailedSink;
             deviceLifeTimeClock.OnExpired += DeviceLifeTimeClockSink;
             deviceUpdateClock.OnExpired += DeviceUpdateClockSink;
 
@@ -834,6 +794,11 @@ namespace MIG.Interfaces.Protocols
             genericControlPoint = new UPnPControlPoint(hostNetworkInfo);
             genericControlPoint.OnSearch += UPnPControlPointSearchSink;
             genericControlPoint.OnNotify += SSDPNotifySink;
+            if (startDiscovery) StartDiscovery();
+        }
+
+        internal void StartDiscovery()
+        {
             genericControlPoint.FindDeviceAsync(searchFilter);
         }
 
@@ -845,9 +810,10 @@ namespace MIG.Interfaces.Protocols
             hostNetworkInfo.OnInterfaceDisabled -= NetworkInfoOldInterfaceSink;
             genericControlPoint.OnSearch -= UPnPControlPointSearchSink;
             genericControlPoint.OnNotify -= SSDPNotifySink;
+            deviceFactory.OnFailed -= DeviceFactoryFailedSink;
             deviceFactory.Shutdown();
             deviceFactory = null;
-            foreach (UPnPDevice dev in activeDeviceList)
+            foreach (UPnPDevice dev in GetCurrentDevices())
             {
                 dev.Removed();
             }
@@ -909,31 +875,30 @@ namespace MIG.Interfaces.Protocols
             }
         }
 
+        private void DeviceFactoryFailedSink(UPnPDeviceFactory sender, Uri url, Exception error, string udn)
+        {
+            // Let the next SSDP announcement retry a failed description fetch.
+            lock (deviceTableLock)
+            {
+                if (udn != null && deviceTable[udn] is DeviceInfo info &&
+                    info.Device == null && info.BaseURL == url)
+                    deviceTable.Remove(udn);
+            }
+        }
+
         private void DeviceFactoryCreationSink(UPnPDeviceFactory sender, UPnPDevice device, Uri locationURL)
         {
-            //Console.WriteLine("UPnPDevice[" + device.FriendlyName + "]@" + device.LocationURL + " advertised UDN[" + device.UniqueDeviceName + "]");
-            if (!deviceTable.Contains(device.UniqueDeviceName))
+            lock (deviceTableLock)
             {
-                EventLogger.Log(this, EventLogEntryType.Error, "UPnPDevice[" + device.FriendlyName + "]@" + device.LocationURL + " advertised UDN[" + device.UniqueDeviceName + "] in xml but not in SSDP");
+                // Device creation is asynchronous. Ignore replies after removal or relocation.
+                if (!(deviceTable[device.UniqueDeviceName] is DeviceInfo info) ||
+                    info.Device != null || info.BaseURL != locationURL) return;
+                info.Device = device;
+                deviceTable[device.UniqueDeviceName] = info;
+                deviceLifeTimeClock.Add(device.UniqueDeviceName, device.ExpirationTimeout);
+                activeDeviceList.Add(device);
             }
-            else
-            {
-                lock (deviceTableLock)
-                {
-                    DeviceInfo info2 = (DeviceInfo)deviceTable[device.UniqueDeviceName];
-                    if (info2.Device != null)
-                    {
-                        EventLogger.Log(this, EventLogEntryType.Information, "Unexpected UPnP Device Creation: " + device.FriendlyName + "@" + device.LocationURL);
-                        return;
-                    }
-                    DeviceInfo info = (DeviceInfo)deviceTable[device.UniqueDeviceName];
-                    info.Device = device;
-                    deviceTable[device.UniqueDeviceName] = info;
-                    deviceLifeTimeClock.Add(device.UniqueDeviceName, device.ExpirationTimeout);
-                    activeDeviceList.Add(device);
-                }
-                OnAddedDeviceEvent.Fire(this, device);
-            }
+            OnAddedDeviceEvent.Fire(this, device);
         }
 
         private void DeviceLifeTimeClockSink(LifeTimeMonitor sender, object obj)
@@ -971,9 +936,10 @@ namespace MIG.Interfaces.Protocols
                 if (deviceTable.ContainsKey(obj))
                 {
                     DeviceInfo info = (DeviceInfo)deviceTable[obj];
-                    if (info.PendingBaseURL != null)
+                    if (info.Device != null && info.PendingBaseURL != null)
                     {
                         info.BaseURL = info.PendingBaseURL;
+                        info.PendingBaseURL = null;
                         info.MaxAge = info.PendingMaxAge;
                         info.SourceEP = info.PendingSourceEP;
                         info.LocalEP = info.PendingLocalEP;
@@ -1014,6 +980,7 @@ namespace MIG.Interfaces.Protocols
             }
             foreach (UPnPDevice device2 in list)
             {
+                if (device2 == null) continue;
                 OnRemovedDeviceEvent.Fire(this, device2);
                 device2.Removed();
             }
@@ -1048,10 +1015,9 @@ namespace MIG.Interfaces.Protocols
 
         public void Rescan(string filter = null)
         {
-            Hashtable ht = (Hashtable)this.deviceTable.Clone();
             lock (this.deviceTableLock)
             {
-                IDictionaryEnumerator enumerator = ht.GetEnumerator();
+                IDictionaryEnumerator enumerator = deviceTable.GetEnumerator();
                 while (enumerator.MoveNext())
                 {
                     string key = (string)enumerator.Key;
@@ -1108,7 +1074,7 @@ namespace MIG.Interfaces.Protocols
                             {
                                 if (info2.BaseURL.Equals(LocationURL))
                                 {
-                                    deviceUpdateClock.Remove(info2);
+                                    deviceUpdateClock.Remove(info2.UDN);
                                     info2.PendingBaseURL = null;
                                     info2.PendingMaxAge = 0;
                                     info2.PendingLocalEP = null;
@@ -1140,6 +1106,8 @@ namespace MIG.Interfaces.Protocols
             {
                 parentDevice = parentDevice.ParentDevice;
             }
+            if (!(deviceTable[parentDevice.UniqueDeviceName] is DeviceInfo info) ||
+                !ReferenceEquals(info.Device, parentDevice)) return null;
             return UnprotectedRemoveMe(parentDevice.UniqueDeviceName);
         }
 
@@ -1152,7 +1120,7 @@ namespace MIG.Interfaces.Protocols
                 device = info.Device;
                 deviceTable.Remove(UDN);
                 deviceLifeTimeClock.Remove(info.UDN);
-                deviceUpdateClock.Remove(info);
+                deviceUpdateClock.Remove(info.UDN);
                 activeDeviceList.Remove(device);
             }
             catch
@@ -1185,7 +1153,7 @@ namespace MIG.Interfaces.Protocols
                     {
                         if (info2.BaseURL.Equals(LocationURL))
                         {
-                            deviceUpdateClock.Remove(info2);
+                            deviceUpdateClock.Remove(info2.UDN);
                             info2.PendingBaseURL = null;
                             info2.PendingMaxAge = 0;
                             info2.PendingLocalEP = null;
@@ -1200,6 +1168,7 @@ namespace MIG.Interfaces.Protocols
                             info2.PendingMaxAge = MaxAge;
                             info2.PendingLocalEP = local;
                             info2.PendingSourceEP = source;
+                            deviceTable[USN] = info2;
                             deviceUpdateClock.Add(info2.UDN, 3);
                         }
                     }
