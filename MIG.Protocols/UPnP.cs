@@ -84,7 +84,9 @@ namespace MIG.Interfaces.Protocols
             AvMedia_GetMute,
             AvMedia_SetMute,
             AvMedia_GetVolume,
-            AvMedia_SetVolume
+            AvMedia_SetVolume,
+            AvMedia_BrowsePage,
+            AvMedia_GetSystemUpdateID
         }
 
         #endregion
@@ -218,165 +220,16 @@ namespace MIG.Interfaces.Protocols
                 // TODO: not implemented yet
                 break;
             case Commands.AvMedia_GetItem:
-                {
-                    string deviceId = request.Address;
-                    string id = request.GetOption(0);
-                    //
-                    var objectId = new UPnPArgument("ObjectID", id);
-                    var flags = new UPnPArgument("BrowseFlag", "BrowseMetadata");
-                    var filter = new UPnPArgument("Filter", "upnp:album,upnp:artist,upnp:genre,upnp:title,res@size,res@duration,res@bitrate,res@sampleFrequency,res@bitsPerSample,res@nrAudioChannels,res@protocolInfo,res@protection,res@importUri");
-                    var startIndex = new UPnPArgument("StartingIndex", (uint)0);
-                    var requestedCount = new UPnPArgument("RequestedCount", (uint)1);
-                    var sortCriteria = new UPnPArgument("SortCriteria", "");
-                    //
-                    var result = new UPnPArgument("Result", "");
-                    var returnedNumber = new UPnPArgument("NumberReturned", "");
-                    var totalMatches = new UPnPArgument("TotalMatches", "");
-                    var updateId = new UPnPArgument("UpdateID", "");
-                    //
-                    InvokeUpnpDeviceService(device, "ContentDirectory", "Browse", new [] {
-                        objectId,
-                        flags,
-                        filter,
-                        startIndex,
-                        requestedCount,
-                        sortCriteria,
-                        result,
-                        returnedNumber,
-                        totalMatches,
-                        updateId
-                    });
-                    //
-                    try
-                    {
-                        string ss = result.DataValue.ToString();
-                        var item = XDocument.Parse(ss, LoadOptions.SetBaseUri).Descendants().Where(ii => ii.Name.LocalName == "item").First();
-                        returnValue = Serialization.JsonSerialize(item, true);
-                    }
-                    catch
-                    {
-                        // TODO: MigService.Log.Error(e);
-                    }
-                }
-                break;
             case Commands.AvMedia_GetUri:
-                {
-                    string deviceId = request.Address;
-                    string id = request.GetOption(0);
-                    //
-                    var objectId = new UPnPArgument("ObjectID", id);
-                    var flags = new UPnPArgument("BrowseFlag", "BrowseMetadata");
-                    var filter = new UPnPArgument("Filter", "upnp:album,upnp:artist,upnp:genre,upnp:title,res@size,res@duration,res@bitrate,res@sampleFrequency,res@bitsPerSample,res@nrAudioChannels,res@protocolInfo,res@protection,res@importUri");
-                    var startIndex = new UPnPArgument("StartingIndex", (uint)0);
-                    var requestedCount = new UPnPArgument("RequestedCount", (uint)1);
-                    var sortCriteria = new UPnPArgument("SortCriteria", "");
-                    //
-                    var result = new UPnPArgument("Result", "");
-                    var returnedNumber = new UPnPArgument("NumberReturned", "");
-                    var totalMatches = new UPnPArgument("TotalMatches", "");
-                    var updateId = new UPnPArgument("UpdateID", "");
-                    //
-                    InvokeUpnpDeviceService(device, "ContentDirectory", "Browse", new UPnPArgument[] {
-                        objectId,
-                        flags,
-                        filter,
-                        startIndex,
-                        requestedCount,
-                        sortCriteria,
-                        result,
-                        returnedNumber,
-                        totalMatches,
-                        updateId
-                    });
-                    //
-                    try
-                    {
-                        string ss = result.DataValue.ToString();
-                        var item = XDocument.Parse(ss, LoadOptions.SetBaseUri).Descendants().Where(ii => ii.Name.LocalName == "item").First();
-                        //
-                        foreach (var i in item.Elements())
-                        {
-                            var protocolUri = i.Attribute("protocolInfo");
-                            if (protocolUri != null)
-                            {
-                                returnValue = new ResponseText(i.Value);
-                                break;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                        // TODO: MigService.Log.Error(e);
-                    }
-                }
-                break;
             case Commands.AvMedia_Browse:
-                {
-                    string deviceId = request.Address;
-                    string id = request.GetOption(0);
-                    //
-                    var objectId = new UPnPArgument("ObjectID", id);
-                    var flags = new UPnPArgument("BrowseFlag", "BrowseDirectChildren");
-                    var filter = new UPnPArgument("Filter", "upnp:album,upnp:artist,upnp:genre,upnp:title,res@size,res@duration,res@bitrate,res@sampleFrequency,res@bitsPerSample,res@nrAudioChannels,res@protocolInfo,res@protection,res@importUri");
-                    var startIndex = new UPnPArgument("StartingIndex", (uint)0);
-                    var requestedCount = new UPnPArgument("RequestedCount", (uint)0);
-                    var sortCriteria = new UPnPArgument("SortCriteria", "");
-                    //
-                    var result = new UPnPArgument("Result", "");
-                    var returnedNumber = new UPnPArgument("NumberReturned", "");
-                    var totalMatches = new UPnPArgument("TotalMatches", "");
-                    var updateId = new UPnPArgument("UpdateID", "");
-                    //
-                    InvokeUpnpDeviceService(device, "ContentDirectory", "Browse", new [] {
-                        objectId,
-                        flags,
-                        filter,
-                        startIndex,
-                        requestedCount,
-                        sortCriteria,
-                        result,
-                        returnedNumber,
-                        totalMatches,
-                        updateId
-                    });
-                    //
-                    try
-                    {
-                        string ss = result.DataValue.ToString();
-                        var root = XDocument.Parse(ss, LoadOptions.SetBaseUri).Elements();
-                        //
-                        string jsonres = "[";
-                        foreach (var i in root.Elements())
-                        {
-                            string itemId = i.Attribute("id").Value;
-                            string itemTitle = i.Descendants().First(n => n.Name.LocalName == "title").Value;
-                            string itemClass = i.Descendants().First(n => n.Name.LocalName == "class").Value;
-                            var protocolInfo = i.Descendants().FirstOrDefault(n => n.Name.LocalName == "res");
-                            if ((itemClass.StartsWith("object.item.videoItem") || itemClass.StartsWith("object.item.audioItem") || itemClass.StartsWith("object.item.imageItem")) && protocolInfo.Attribute("protocolInfo") != null)
-                            {
-
-                                string itemProtocolInfo = "";
-                                if (protocolInfo.Attribute("protocolInfo") != null)
-                                {
-                                    itemProtocolInfo = protocolInfo.Attribute("protocolInfo").Value;
-                                }
-                                jsonres += "{ \"Id\": \"" + itemId + "\", \"Title\": \"" + itemTitle.Replace("\"", "\\\"") + "\", \"Class\": \"" + itemClass + "\", \"ProtocolInfo\": \"" + itemProtocolInfo + "\" },\n";
-                            }
-                            else
-                            {
-                                jsonres += "{ \"Id\": \"" + itemId + "\", \"Title\": \"" + itemTitle.Replace("\"", "\\\"") + "\", \"Class\": \"" + itemClass + "\" },\n";
-                            }
-                        }
-                        jsonres = jsonres.TrimEnd(',', '\n') + "]";
-                        //
-                        returnValue = jsonres;
-                    }
-                    catch
-                    {
-                        // TODO: MigService.Log.Error(e);
-                    }
-                }
-                break;
+            case Commands.AvMedia_BrowsePage:
+            case Commands.AvMedia_GetSystemUpdateID:
+                var directory = device?.Services?.Cast<UPnPService>().FirstOrDefault(s =>
+                    s.ServiceID.StartsWith("urn:upnp-org:serviceId:ContentDirectory", StringComparison.Ordinal));
+                if (directory == null)
+                    return new ResponseStatus(Status.Error, "ContentDirectory unavailable");
+                return ContentDirectory.Execute(command, request, (action, args) =>
+                    directory.InvokeSync(action, args, 10000));
             case Commands.AvMedia_GetTransportInfo:
                 {
                     var instanceId = new UPnPArgument("InstanceID", (uint)0);
@@ -699,6 +552,7 @@ namespace MIG.Interfaces.Protocols
         private UPnPDevice GetUpnpDevice(string deviceId)
         {
             UPnPDevice device = null;
+            if (controlPoint == null) return null;
             foreach (UPnPDevice d in controlPoint.DeviceTable)
             {
                 if (d.UniqueDeviceName == deviceId)

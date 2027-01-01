@@ -10,10 +10,8 @@ before_build:
 build:
   project: .\MIG.Protocols.sln
   verbosity: minimal
-test:
-  assemblies:
-    only:
-      - MIG.Protocols.Tests/bin/Debug/MIG.Protocols.Tests.dll
+test_script:
+  - dotnet test MIG.Protocols.Tests/MIG.Protocols.Tests.csproj -c Release -f net10.0 --no-build
 after_test:
   - ps: .\MIG.Protocols\nuget_pack.ps1
 artifacts:
@@ -25,12 +23,5 @@ deploy:
       secure: QJoBiqbeg1z+3WRoH1IdXRsnXtvwS95U2Z89JH9DrnEhJYMYbRpKjUmGEbOU3OnDLFz8gKqzP8y7KpL226lCb/Y+W6CTt7EGouenMIKnzZBllZVvSG73LdhHgD8RbxIy
     draft: false
     prerelease: false    
-    on:
-      appveyor_repo_tag: true
-  - provider: NuGet
-    api_key:
-      secure: VLSz2Mm3RJU7/uhvY1kOSfewPUL43YB7sxMOadvqUyrIFcU2DV2S84mtuySIJJX0
-    skip_symbols: false
-    artifact: /.*\.nupkg/
     on:
       appveyor_repo_tag: true
