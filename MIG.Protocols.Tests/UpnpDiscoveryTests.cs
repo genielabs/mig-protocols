@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Threading;
 using MIG.Interfaces.Protocols;
 using NUnit.Framework;
 using OpenSource.UPnP;
@@ -14,27 +15,28 @@ public class UpnpDiscoveryTests
     private static readonly IPEndPoint Endpoint = new(IPAddress.Loopback, 1900);
     private readonly List<UpnpSmartControlPoint.Discovery> attempts = new();
     private UpnpSmartControlPoint point = null!;
+    private int releases;
 
     [SetUp]
     public void Setup()
     {
         attempts.Clear();
-        point = new UpnpSmartControlPoint(attempts.Add);
+        // Embedded test devices have no Intel control-point web server to detach.
+        releases = 0;
+        point = new UpnpSmartControlPoint(attempts.Add, _ => Interlocked.Increment(ref releases));
     }
 
     [TearDown]
     public void Shutdown()
     {
-        // Embedded test doubles have no Intel control-point web server to detach.
-        point.DeviceTable.Clear();
         point.ShutDown();
     }
 
-    private void Search(Uri location) =>
-        point.UPnPControlPointSearchSink(Endpoint, Endpoint, location, "tv", "upnp:rootdevice", 900);
+    private void Search(Uri location, int maxAge = 900) =>
+        point.UPnPControlPointSearchSink(Endpoint, Endpoint, location, "tv", "upnp:rootdevice", maxAge);
 
-    private void Notify(bool alive) =>
-        point.SSDPNotifySink(Endpoint, Endpoint, Root, alive, "tv", "upnp:rootdevice", 900, null!);
+    private void Notify(bool alive, int maxAge = 900) =>
+        point.SSDPNotifySink(Endpoint, Endpoint, Root, alive, "tv", "upnp:rootdevice", maxAge, null!);
 
     private static UPnPDevice Device(Uri root, string udn = "tv")
     {
@@ -100,6 +102,68 @@ public class UpnpDiscoveryTests
         Search(other);
         attempts[3].Completed(null!, Device(other), new Uri(other, "/service.xml"));
         Assert.That(point.GetCurrentDevices(), Has.Length.EqualTo(1));
+    }
+
+    [Test]
+    public void DeviceExpiresWithoutFurtherTrafficAndCanBeDiscoveredAgain()
+    {
+        using var expired = new ManualResetEventSlim();
+        var device = Device(Root);
+        UpnpSmartControlPoint.DeviceHandler handler = (_, current) =>
+        {
+            if (ReferenceEquals(current, device)) expired.Set();
+        };
+        point.OnDeviceExpired += handler;
+        Search(Root, 1);
+        attempts[0].Completed(null!, device, Scpd);
+        Assert.That(expired.Wait(4000), Is.True);
+        Assert.That(point.GetCurrentDevices(), Is.Empty);
+        Assert.That(releases, Is.EqualTo(1));
+        Search(Root);
+        Assert.That(attempts, Has.Count.EqualTo(2));
+        GC.KeepAlive(handler); // The event uses weak references.
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void AliveOrSearchResponseRenewsLifetime(bool alive)
+    {
+        using var expired = new ManualResetEventSlim();
+        UpnpSmartControlPoint.DeviceHandler handler = (_, _) => expired.Set();
+        point.OnDeviceExpired += handler;
+        var device = Device(Root);
+        Search(Root, 1);
+        attempts[0].Completed(null!, device, Scpd);
+        if (alive) Notify(true, 3);
+        else Search(Root, 3);
+
+        Assert.That(expired.Wait(1500), Is.False);
+        Assert.That(point.GetCurrentDevices(), Is.EqualTo(new[] { device }));
+        Assert.That(attempts, Has.Count.EqualTo(1));
+        Assert.That(expired.Wait(4000), Is.True);
+        Assert.That(releases, Is.EqualTo(1));
+        GC.KeepAlive(handler);
+    }
+
+    [Test]
+    public void ShutdownReleasesOnceAndIgnoresLateTraffic()
+    {
+        using var expired = new ManualResetEventSlim();
+        UpnpSmartControlPoint.DeviceHandler handler = (_, _) => expired.Set();
+        point.OnDeviceExpired += handler;
+        Search(Root, 1);
+        attempts[0].Completed(null!, Device(Root), Scpd);
+        point.ShutDown();
+        point.ShutDown();
+        point.StartDiscovery();
+        point.Rescan();
+        Notify(true);
+        Search(Root);
+        Assert.That(point.GetCurrentDevices(), Is.Empty);
+        Assert.That(attempts, Has.Count.EqualTo(1));
+        Assert.That(expired.Wait(1500), Is.False);
+        Assert.That(releases, Is.EqualTo(1));
+        GC.KeepAlive(handler);
     }
 
     [Test]

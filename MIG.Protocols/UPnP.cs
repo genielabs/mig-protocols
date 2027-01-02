@@ -766,6 +766,7 @@ namespace MIG.Interfaces.Protocols
     {
         private ArrayList activeDeviceList = ArrayList.Synchronized(new ArrayList());
         private readonly Action<Discovery> startDiscovery;
+        private readonly Action<UPnPDevice> releaseDevice;
         private bool stopped;
         private LifeTimeMonitor deviceLifeTimeClock = new LifeTimeMonitor();
         private Hashtable deviceTable = new Hashtable();
@@ -784,9 +785,10 @@ namespace MIG.Interfaces.Protocols
 
         // Separate SSDP sockets from device initialization so both discovery paths
         // can also be exercised with a deterministic descriptor loader.
-        internal UpnpSmartControlPoint(Action<Discovery> loader)
+        internal UpnpSmartControlPoint(Action<Discovery> loader, Action<UPnPDevice> release = null)
         {
             startDiscovery = loader;
+            releaseDevice = release ?? (device => device.Removed());
             deviceLifeTimeClock.OnExpired += DeviceLifeTimeClockSink;
             deviceUpdateClock.OnExpired += DeviceUpdateClockSink;
         }
@@ -804,33 +806,51 @@ namespace MIG.Interfaces.Protocols
 
         internal void StartDiscovery()
         {
-            genericControlPoint.FindDeviceAsync(searchFilter);
+            FindDevices(searchFilter);
+        }
+
+        private void FindDevices(string filter)
+        {
+            // A network callback may already be queued when ShutDown unsubscribes.
+            lock (deviceTableLock)
+            {
+                if (!stopped) genericControlPoint?.FindDeviceAsync(filter);
+            }
         }
 
         public void ShutDown()
         {
+            UPnPDevice[] devices;
             lock (deviceTableLock)
             {
                 if (stopped) return;
                 stopped = true;
                 foreach (DeviceInfo info in deviceTable.Values) info.Pending?.Dispose();
+                deviceLifeTimeClock.Clear();
+                deviceUpdateClock.Clear();
                 deviceTable.Clear();
+                devices = GetCurrentDevices();
+                activeDeviceList.Clear();
             }
             deviceLifeTimeClock.OnExpired -= DeviceLifeTimeClockSink;
             deviceUpdateClock.OnExpired -= DeviceUpdateClockSink;
             if (genericControlPoint != null)
             {
+                hostNetworkInfo.OnNewInterface -= NetworkInfoNewInterfaceSink;
                 hostNetworkInfo.OnInterfaceDisabled -= NetworkInfoOldInterfaceSink;
                 genericControlPoint.OnSearch -= UPnPControlPointSearchSink;
                 genericControlPoint.OnNotify -= SSDPNotifySink;
             }
-            foreach (UPnPDevice dev in GetCurrentDevices())
+            try
             {
-                dev.Removed();
+                foreach (UPnPDevice dev in devices) releaseDevice(dev);
             }
-            hostNetworkInfo = null;
-            genericControlPoint?.Dispose();
-            genericControlPoint = null;
+            finally
+            {
+                hostNetworkInfo = null;
+                genericControlPoint?.Dispose();
+                genericControlPoint = null;
+            }
         }
 
         public ArrayList DeviceTable
@@ -973,7 +993,7 @@ namespace MIG.Interfaces.Protocols
             }
             if (info.Device != null)
             {
-                info.Device.Removed();
+                releaseDevice(info.Device);
                 OnDeviceExpiredEvent.Fire(this, info.Device);
             }
         }
@@ -1008,10 +1028,7 @@ namespace MIG.Interfaces.Protocols
 
         private void NetworkInfoNewInterfaceSink(NetworkInfo sender, IPAddress Intfce)
         {
-            if (genericControlPoint != null)
-            {
-                genericControlPoint.FindDeviceAsync(searchFilter);
-            }
+            StartDiscovery();
         }
 
         private void NetworkInfoOldInterfaceSink(NetworkInfo sender, IPAddress Intfce)
@@ -1019,9 +1036,10 @@ namespace MIG.Interfaces.Protocols
             ArrayList list = new ArrayList();
             lock (deviceTableLock)
             {
+                if (stopped) return;
                 foreach (UPnPDevice device in GetCurrentDevices())
                 {
-                    if (device.InterfaceToHost.Equals(Intfce))
+                    if (Intfce.Equals(device.InterfaceToHost))
                     {
                         list.Add(UnprotectedRemoveMe(device));
                     }
@@ -1031,9 +1049,9 @@ namespace MIG.Interfaces.Protocols
             {
                 if (device2 == null) continue;
                 OnRemovedDeviceEvent.Fire(this, device2);
-                device2.Removed();
+                releaseDevice(device2);
             }
-            genericControlPoint.FindDeviceAsync(searchFilter);
+            StartDiscovery();
         }
 
         internal void RemoveMe(UPnPDevice _d)
@@ -1054,7 +1072,7 @@ namespace MIG.Interfaces.Protocols
             }
             if (device2 != null)
             {
-                device2.Removed();
+                releaseDevice(device2);
             }
             if (device2 != null)
             {
@@ -1073,10 +1091,7 @@ namespace MIG.Interfaces.Protocols
                     if (((DeviceInfo)enumerator.Value).Device != null) deviceLifeTimeClock.Add(key, 20);
                 }
             }
-            if (genericControlPoint != null)
-            {
-                genericControlPoint.FindDeviceAsync(filter != null ? filter : searchFilter);
-            }
+            FindDevices(filter ?? searchFilter);
         }
 
         internal void SSDPNotifySink(IPEndPoint source, IPEndPoint local, Uri LocationURL, bool IsAlive, string USN, string SearchTarget, int MaxAge, HTTPMessage Packet)
@@ -1092,7 +1107,7 @@ namespace MIG.Interfaces.Protocols
                     }
                     if (device != null)
                     {
-                        device.Removed();
+                        releaseDevice(device);
                     }
                     if (device != null)
                     {
